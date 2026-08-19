@@ -17,3 +17,7 @@ Requires **Python 3.7+**, no third-party dependencies.
 - Save — this creates a Calendar event; open **Calendar** and set it to repeat **daily** or **weekly**
 
 > The script uses the Python interpreter found in `<git_repo>/.venv/bin/python` (or the system Python if absent).
+
+## Remarks
+
+This code is 99% AI, however it works as expected.

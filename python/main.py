@@ -5,7 +5,7 @@
 export ROOT="$(realpath "$(dirname "$0")/..")"
 for candidate in "$ROOT/.venv/bin/python" python3 python; do PYTHON=$(command -v "$candidate") && break ; done
 "$PYTHON" -c 'import sys; sys.version_info >= (3, 7) or sys.exit(f"Python >= 3.7 required (found {sys.version.split()[0]})")' || exit 1
-exec "$ROOT/.venv/bin/python" "$0" $@ ; ".
+exec "$PYTHON" "$0" "$@" ; ".
 """
 
 from __future__ import annotations
