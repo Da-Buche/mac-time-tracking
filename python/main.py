@@ -19,21 +19,30 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-LOG_PATTERN = re.compile(
-    r"^(?P<d>\d{4}-\d{2}-\d{2})\s+"
-    r"(?P<t>\d{2}:\d{2}:\d{2})\s+"
-    r"(?P<utc>[+-]\d{4}).*?"
-    r"\b(?P<state>created|timedout)\s+userisactive\b",
-    flags=re.IGNORECASE,
+LINE_PATTERN = re.compile(
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})\s+"
+    r"(?P<category>\S+(?: \S+)*?)\s*\t\s*(?P<message>.*)$"
 )
+ASSERTION_PATTERN = re.compile(
+    r"^PID \d+\(.*?\) (?P<action>Created|TurnedOn|TurnedOff|TimedOut|Released)"
+    r" UserIsActive\b.*\bid:(?P<id>\S+)"
+)
+ASSERTION_KINDS = {
+    "Created": "assert_on",
+    "TurnedOn": "assert_on",
+    "TurnedOff": "assert_off",
+    "TimedOut": "assert_off",
+    "Released": "assert_off",
+}
 
 
 @dataclass(frozen=True)
 class Event:
-    """One UserIsActive event."""
+    """One power-management event relevant to user activity."""
 
     at: datetime
-    state: str
+    kind: str
+    key: str = ""
 
 
 @dataclass
@@ -56,62 +65,37 @@ def run_pmset_log() -> str:
     return result.stdout
 
 
+def classify_line(category: str, message: str) -> tuple[str, str] | None:
+    """Map one pmset log line to an event kind and key."""
+    if category == "Assertions":
+        match = ASSERTION_PATTERN.match(message)
+        if match:
+            return ASSERTION_KINDS[match.group("action")], match.group("id")
+        return None
+    if category == "Sleep" and message.startswith("Entering Sleep"):
+        return "sleep", ""
+    if category == "Wake":
+        return "wake", ""
+    if category == "Start":
+        return "boot", ""
+    return None
+
+
 def parse_events(raw_log: str) -> list[Event]:
-    """Extract UserIsActive created/timedout events from pmset log text."""
+    """Extract user-activity related events from pmset log text."""
     events: list[Event] = []
     for line in raw_log.splitlines():
-        match = LOG_PATTERN.search(line)
+        match = LINE_PATTERN.match(line)
         if not match:
             continue
-        stamp = f"{match.group('d')} {match.group('t')} {match.group('utc')}"
-        at = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z")
-        state = match.group("state").lower()
-        events.append(Event(at=at, state=state))
+        classified = classify_line(match.group("category"), match.group("message"))
+        if not classified:
+            continue
+        at = datetime.strptime(match.group("stamp"), "%Y-%m-%d %H:%M:%S %z")
+        kind, key = classified
+        events.append(Event(at=at, kind=kind, key=key))
     events.sort(key=lambda ev: ev.at)
     return events
-
-
-def normalize_events(events: list[Event]) -> list[Event]:
-    """Normalize events to valid created/timedout boundaries."""
-    if not events:
-        return []
-
-    first_created = next(
-        (idx for idx, ev in enumerate(events) if ev.state == "created"), -1
-    )
-    if first_created < 0:
-        return []
-
-    last_timedout = next(
-        (
-            idx
-            for idx in range(len(events) - 1, -1, -1)
-            if events[idx].state == "timedout"
-        ),
-        -1,
-    )
-    if last_timedout < 0 or last_timedout <= first_created:
-        return []
-
-    trimmed = events[first_created : last_timedout + 1]
-    normalized: list[Event] = []
-    i = 0
-    while i < len(trimmed):
-        state = trimmed[i].state
-        if state == "created":
-            normalized.append(trimmed[i])
-            i += 1
-            while i < len(trimmed) and trimmed[i].state == "created":
-                i += 1
-            continue
-
-        j = i
-        while j + 1 < len(trimmed) and trimmed[j + 1].state == "timedout":
-            j += 1
-        normalized.append(trimmed[j])
-        i = j + 1
-
-    return normalized
 
 
 def split_interval_across_days(
@@ -128,7 +112,7 @@ def split_interval_across_days(
     while current_start.date() < end.date():
         day_end = datetime.combine(
             current_start.date(),
-            time(hour=23, minute=59),
+            time.max,
             tzinfo=current_start.tzinfo,
         )
         if day_end > current_start:
@@ -146,21 +130,38 @@ def split_interval_across_days(
 
 
 def events_to_intervals(events: list[Event]) -> list[tuple[datetime, datetime]]:
-    """Build start/end intervals from alternating normalized events."""
+    """Build intervals where a UserIsActive assertion is held while awake.
+
+    UserIsActive assertions survive sleep (they only time out hours later),
+    so sleep closes the interval and a full wake may reopen it. DarkWake is
+    not a user wake. The still-open interval at the end of the log is
+    dropped and picked up by a later run.
+    """
     intervals: list[tuple[datetime, datetime]] = []
-    i = 0
-    while i + 1 < len(events):
-        first = events[i]
-        second = events[i + 1]
-        if (
-            first.state == "created"
-            and second.state == "timedout"
-            and second.at > first.at
-        ):
-            intervals.append((first.at, second.at))
-            i += 2
-        else:
-            i += 1
+    held: set[str] = set()
+    awake = True
+    start: datetime | None = None
+
+    for ev in events:
+        if ev.kind == "assert_on":
+            held.add(ev.key)
+        elif ev.kind == "assert_off":
+            held.discard(ev.key)
+        elif ev.kind == "sleep":
+            awake = False
+        elif ev.kind == "wake":
+            awake = True
+        elif ev.kind == "boot":
+            held.clear()
+            awake = True
+
+        active = bool(held) and awake
+        if active and start is None:
+            start = ev.at
+        elif not active and start is not None:
+            if ev.at > start:
+                intervals.append((start, ev.at))
+            start = None
     return intervals
 
 
@@ -190,8 +191,7 @@ def group_intervals_by_day(
     merge_threshold_minutes: int,
 ) -> dict[date, DayData]:
     """Compile merged intervals per day from raw events."""
-    normalized = normalize_events(events)
-    intervals = events_to_intervals(normalized)
+    intervals = events_to_intervals(events)
 
     by_day_intervals: dict[date, list[tuple[datetime, datetime]]] = defaultdict(list)
     by_day_utc: dict[date, str] = {}
