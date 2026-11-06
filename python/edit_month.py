@@ -163,6 +163,11 @@ def day_qualifies_for_extension(day: dict) -> bool:
     return first_in >= 15 and last_out <= 1425
 
 
+def find_longest_day(days: list[dict]) -> dict | None:
+    """Return the day with the most total minutes, or None."""
+    return max(days, key=lambda d: d["total_minutes"]) if days else None
+
+
 def adjust_day(day: dict) -> dict:
     """Extend the first in by 15 min and last out by 15 min."""
     new_intervals = [list(iv) for iv in day["intervals"]]
@@ -184,6 +189,47 @@ def adjust_day(day: dict) -> dict:
         "total_minutes": total_minutes,
         "total_hours": total_minutes / 60.0,
         "adjusted": True,
+    }
+
+
+def trim_edge(intervals: list[list[int]], minutes: int, from_end: bool) -> None:
+    """Remove `minutes` from the start (or end) of the day, in place.
+
+    Slots shorter than or equal to the remaining amount are dropped entirely
+    and the remainder cascades to the next slot.
+    """
+    remaining = minutes
+    while remaining > 0 and intervals:
+        idx = -1 if from_end else 0
+        dur = intervals[idx][1] - intervals[idx][0]
+        if dur <= remaining:
+            intervals.pop(idx)
+            remaining -= dur
+        elif from_end:
+            intervals[idx][1] -= remaining
+            remaining = 0
+        else:
+            intervals[idx][0] += remaining
+            remaining = 0
+
+
+def trim_longest_day(day: dict) -> dict:
+    """Remove 15 min from the earliest slot and 15 min from the latest slot."""
+    new_intervals = sorted([list(iv) for iv in day["intervals"]])
+    if not new_intervals:
+        return day
+
+    trim_edge(new_intervals, 15, from_end=False)
+    trim_edge(new_intervals, 15, from_end=True)
+
+    total_minutes = sum((end - start) for start, end in new_intervals)
+
+    return {
+        **day,
+        "intervals": new_intervals,
+        "total_minutes": total_minutes,
+        "total_hours": total_minutes / 60.0,
+        "trimmed": True,
     }
 
 
@@ -274,25 +320,51 @@ def main() -> int:
 
     # Step 6: If shortfall > 0, extend the day with smallest hours
     if shortfall > 0:
-        half_hours_needed = -(-int(shortfall * 2) // 1)  # ceiling of shortfall / 0.5
-
-        # Find qualifying days and the one with smallest hours
         qualifying = [d for d in worked_days if day_qualifies_for_extension(d)]
         if not qualifying:
             print("WARNING: No qualifying day for time extension (all days start/end near midnight)", file=sys.stderr)
-            # Still proceed with what we have
         else:
-            # Find day with smallest total hours among qualifying
-            best_day = min(qualifying, key=lambda d: d["total_hours"])
-            print(f"Extending {best_day['date'].isoformat()} (smallest: {best_day['total_hours']:.1f}h)", file=sys.stderr)
+            best_day = min(qualifying, key=lambda d: d["total_minutes"])
+            idx = worked_days.index(best_day)
+            print(f"Extending {best_day['date'].isoformat()} (smallest: {format_total(best_day['total_minutes'])})", file=sys.stderr)
 
-            # Apply extensions
+            shortfall_minutes = len(worked_days) * 480 - sum(d["total_minutes"] for d in worked_days)
             extensions = 0
-            while shortfall > 0 and extensions < half_hours_needed and best_day in qualifying:
-                best_day = adjust_day(best_day)
-                shortfall -= 0.5
+            while shortfall_minutes > 0:
+                if not day_qualifies_for_extension(worked_days[idx]):
+                    print(
+                        f"WARNING: {best_day['date'].isoformat()} cannot be extended further without crossing midnight, "
+                        f"{format_total(shortfall_minutes)} still missing",
+                        file=sys.stderr,
+                    )
+                    break
+                worked_days[idx] = adjust_day(worked_days[idx])
+                shortfall_minutes = len(worked_days) * 480 - sum(d["total_minutes"] for d in worked_days)
                 extensions += 1
-                print(f"  Extension {extensions + 1}: total now {best_day['total_hours']:.1f}h", file=sys.stderr)
+                print(f"  Extension {extensions}: day total now {format_total(worked_days[idx]['total_minutes'])}", file=sys.stderr)
+
+    # Step 6b: If excess hours, trim the longest day
+    cap_minutes = len(worked_days) * 480 + 960  # (worked_days * 8) + 16, in minutes
+    excess = sum(d["total_minutes"] for d in worked_days) - cap_minutes
+
+    if excess > 0:
+        print(f"Excess: {format_total(excess)} over cap {format_total(cap_minutes)}", file=sys.stderr)
+
+    cycles = 0
+    while excess > 0:
+        longest = find_longest_day(worked_days)
+        if not longest or longest["total_minutes"] == 0:
+            break
+        idx = worked_days.index(longest)
+        worked_days[idx] = trim_longest_day(longest)
+        excess = sum(d["total_minutes"] for d in worked_days) - cap_minutes
+        cycles += 1
+        print(
+            f"  Trim {cycles}: {longest['date'].isoformat()} "
+            f"{format_total(longest['total_minutes'])} -> {format_total(worked_days[idx]['total_minutes'])}, "
+            f"month total now {format_total(sum(d['total_minutes'] for d in worked_days))}",
+            file=sys.stderr,
+        )
 
     # Step 7: Write output
     max_pairs = max((len(d["intervals"]) for d in worked_days), default=0)
