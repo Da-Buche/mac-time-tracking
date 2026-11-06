@@ -189,7 +189,6 @@ def adjust_day(day: dict) -> dict:
 
 def format_total(total_minutes: int) -> str:
     """Format total minutes as HH:MM."""
-    total_minutes = round(total_minutes / 60)
     hours, mins = divmod(total_minutes, 60)
     return f"{hours:02d}:{mins:02d}"
 
